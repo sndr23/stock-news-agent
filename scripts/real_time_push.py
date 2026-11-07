@@ -164,7 +164,6 @@ from src.rt_push.same_event import (  # noqa: F401
     _is_truncated_title,
     _TRUNCATED_ENDINGS,
     _title_has_entity,
-    _candidate_sort_key,
     _topic_saturated,
     _central_bank_shared,
     _CENTRAL_BANK_ENTITIES,
@@ -590,6 +589,158 @@ _TECH_OVERRIDE_VIEW_WORDS = [
 
 
 
+_HARD_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:亿|万亿|%|个百分点)")
+_OFFICIAL_ACTION_MARKERS = (
+    "央行", "证监会", "发改委", "财政部", "六部门", "发文", "降准", "降息",
+    "加息", "制裁", "关税", "立案", "处罚", "退市", "非农", "CPI",
+    "失业率", "GDP", "政策", "公告",
+)
+_ROUTINE_ANNOUNCE_MARKERS = (
+    "进展公告", "前十名股东", "持股变动进展", "例行披露",
+)
+_HARD_ANNOUNCE_MARKERS = (
+    "回购股份方案", "解除质押", "重大合同", "业绩预告", "业绩快报",
+    "立案", "处罚", "增持计划", "减持计划", "分红",
+)
+_RECAP_MARKERS = (
+    "复盘", "什么信号", "缘何", "前经济学家", "或成定局", "会走多远",
+    "还没跌完",
+)
+_ETF_PROMO_MARKERS = ("引爆", "资产", "涨超", "涨幅", "翻红", "拉升", "跟踪指数")
+_ETF_HARD_FACT_MARKERS = (
+    "获批", "正式获批", "营收", "净利润", "同比", "价格已", "现货价格", "翻",
+    "供需", "缺口", "量产", "投产", "扩产", "供应链", "规模", "成立", "发行",
+)
+
+
+def _candidate_actionability(x: dict) -> int:
+    # 既有排序单测的 dict 多无 source；要求有可信来源才启用该层，保持原层序。
+    source = str(x.get("source") or "").strip()
+    if not source or "自媒体" in source:
+        return 0
+    text = f"{x.get('title', '')} {x.get('content', '')}"
+    if _hard_event_novelty_facts(x) or _is_macro_data_release(text) or _is_major_deal_event(text):
+        return 1
+    if _HARD_NUMBER_RE.search(text) and any(m in text for m in _OFFICIAL_ACTION_MARKERS):
+        return 1
+    return 0
+
+
+def _direction_gate_reason(news: dict, judge: dict, watch_direct: bool = False) -> str:
+    # P0-1：方向标签不再等同重要性；高分硬事实可跨过弱方向，低分软观点仍拦。
+    if watch_direct:
+        return ""
+    direction = str(judge.get("direction") or "neutral").lower()
+    if direction in ("bullish", "bearish"):
+        return ""
+    score = _to_float(judge.get("score", 0))
+    if score >= 6 and _candidate_actionability(news):
+        return ""
+    return "direction"
+
+
+def _watch_direct_routine_reason(news: dict, judge: dict) -> str:
+    # H-3：持仓公告直通保留硬公告，例行进展/股东名录不再绕过全部质量门。
+    if not news.get("_watch_announce"):
+        return ""
+    title = str(news.get("title") or "")
+    routine = any(m in title for m in _ROUTINE_ANNOUNCE_MARKERS)
+    hard_announce = any(m in title for m in _HARD_ANNOUNCE_MARKERS)
+    low_value = (not judge.get("push")) or _to_float(judge.get("score", 0)) < 6
+    return "watch_direct_routine" if routine and not hard_announce and low_value else ""
+
+
+def _extra_noise_reason(news: dict, judge: dict) -> str:
+    # P0-3：只挂在原规则最后一层，既有栏目/指数/盘面/播报体语义保持不变。
+    title = str(news.get("title") or "")
+    hard_fact = bool(_candidate_actionability(news)) or bool(_hard_event_novelty_facts(news))
+    hard_fact = hard_fact or _is_macro_data_release(title) or _is_major_deal_event(title)
+    watch_name = str(news.get("name") or "")
+    watch_announce = bool(news.get("_watch_announce"))
+    routine_announce = "进展公告" in title and "回购股份方案" not in title
+    if routine_announce and not hard_fact and not watch_announce and not watch_name:
+        return "例行进展"
+    if any(m in title for m in _RECAP_MARKERS) and not hard_fact and not watch_announce:
+        return "观点复盘"
+    etf_like = "ETF" in title.upper() and any(m in title for m in _ETF_PROMO_MARKERS)
+    etf_hard_fact = any(m in title for m in _ETF_HARD_FACT_MARKERS)
+    if etf_like and not hard_fact and not etf_hard_fact and not watch_announce:
+        return "ETF营销"
+    norm = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9.%]+", "", title)
+    repeat_match = re.search(r"(.{8,30}).*\1", norm)
+    if repeat_match and not hard_fact and not watch_announce:
+        frag = repeat_match.group(1)
+        if len(re.findall(r"[\u4e00-\u9fa5A-Za-z]", frag)) >= 6:
+            return "重复片段"
+    return ""
+
+
+def _hard_event_override_available(news: dict, judge: dict, sig: dict,
+                                   pushed_events: list):
+    if not judge.get("push"):
+        return False, ""
+    if judge.get("direction") not in ("bullish", "bearish"):
+        return False, ""
+    if _to_float(judge.get("score", 0)) < 8:
+        return False, ""
+    chain = _hard_event_chain_key(sig, news)
+    if not chain:
+        return False, ""
+    if not _hard_event_topic_exemption_available(news, judge, sig, pushed_events):
+        return False, ""
+    return True, chain
+
+
+def _select_candidates_with_quota(candidates: list, max_candidates: int, quota: int = 2) -> list:
+    if max_candidates <= 0:
+        return []
+    ranked = sorted(candidates, key=_candidate_sort_key, reverse=True)
+    if max_candidates >= len(ranked):
+        return ranked
+    selected = list(ranked[:max_candidates])
+    hard_outside = [x for x in ranked[max_candidates:] if _candidate_actionability(x)]
+    chosen_hard = sum(1 for x in selected if _candidate_actionability(x))
+    needed = min(max(0, quota - chosen_hard), len(hard_outside))
+    for hard_item in hard_outside[:needed]:
+        replaced = False
+        for i in range(len(selected) - 1, -1, -1):
+            if not _candidate_actionability(selected[i]):
+                selected.pop(i)
+                selected.append(hard_item)
+                replaced = True
+                break
+        if not replaced:
+            break
+    return sorted(selected, key=_candidate_sort_key, reverse=True)
+
+
+def _round_theme_key(sig: dict) -> str:
+    parts = []
+    for field in ("stocks", "entities", "sectors"):
+        value = sig.get(field) or []
+        if isinstance(value, (list, tuple, set)):
+            parts.extend(str(v).strip() for v in value if str(v).strip())
+        elif str(value).strip():
+            parts.append(str(value).strip())
+    return "|".join(sorted(set(parts))) or "misc"
+
+
+def _pushed_decision_fields(n: dict, j: dict, cand: dict, noise_reason,
+                            watch_direct: bool, hard_event_exemption: bool,
+                            hard_event_chain: str, hard_event_override: bool) -> dict:
+    return {
+        "score": j.get("score"),
+        "gate": "pushed",
+        "reason": str(j.get("reason") or "")[:120],
+        "pref_score": _to_float(n.get("_pref_score", 0)),
+        "relevance": _to_float(n.get("_relevance", 0)),
+        "noise_reason": str(noise_reason or ""),
+        "watch_direct": bool(watch_direct),
+        "topic_exemption_chain": str(hard_event_chain or "") if hard_event_exemption else "",
+        "hard_event_override": bool(hard_event_override),
+    }
+
+
 def _is_noise_push(news: dict, judge: dict, leader_watchlist: set) -> str:
     """栏目汇总/指数播报/盘面异动类噪声识别（2026-08-11 修复）
 
@@ -656,7 +807,7 @@ def _is_noise_push(news: dict, judge: dict, leader_watchlist: set) -> str:
         broadcast_reason = ""
     if broadcast_reason:
         return broadcast_reason
-    return ""
+    return _extra_noise_reason(news, judge)
 
 
 
@@ -1188,6 +1339,7 @@ def _candidate_sort_key(x: dict) -> tuple:
         1 if x.get("_hit_signal") else 0,
         1 if _is_macro_data_release(text) else 0,
         float(x.get("_relevance") or 0.0),
+        _candidate_actionability(x),
         1 if not x.get("_truncated") else 0,
         _headline_quality(x),
         x["_pref_score"],
@@ -2092,9 +2244,11 @@ def run_once(dry_run: bool = False) -> dict:
         # 科技条目（韩国/存储/英伟达等宽泛词也命中）仍可能把宏观数据挤出——
         # 今日 36 推中存储 17 条、宏观 0 条实证。宏观优先确保 CPI/降准等
         # 确定性宏观事件在溢出时不被打压。
-        candidates.sort(key=_candidate_sort_key, reverse=True)
-        overflow = candidates[max_candidates:]
-        candidates = candidates[:max_candidates]
+        ranked = sorted(candidates, key=_candidate_sort_key, reverse=True)
+        hard_quota = _env_int("RT_HARD_EVENT_QUOTA", 2)
+        candidates = _select_candidates_with_quota(candidates, max_candidates, quota=hard_quota)
+        _selected_ids = {id(x) for x in candidates}
+        overflow = [x for x in ranked if id(x) not in _selected_ids]
         now_for_pend = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
         for n in overflow:
             retry = int(n.get("_pend_retry", 0)) + 1
@@ -2198,10 +2352,14 @@ def run_once(dry_run: bool = False) -> dict:
     # 全局日推送上限（2026-09-07 P0 审计 3.2）：0=不启用（默认，向后兼容）。
     # 每轮读取 env（而非模块级缓存），便于测试与热调参。
     daily_push_limit = _env_int("RT_MAX_PUSH_PER_DAY", 0)
+    round_budget_limit = _env_int("RT_ROUND_TOPIC_LIMIT", 2)
+    round_theme_counts = {}
     _cand_seen = set()  # P7-1：本轮已记录的候选 (日期,事件签名)，防同轮重复落 candidate_events
     for n, j in reps:
         hard_event_exemption = False
         hard_event_chain = ""
+        hard_event_override = False
+        noise_reason = ""
         # watchlist 公告直通（2026-09-07 P1）：白名单公告已跳过预筛竞争，
         # 此处继续跳过强档方向/噪声/阈值/风险降级/题材饱和/日限额等闸门直接
         # 推送（LLM 判定仍必须完成——judged=False 照常挂起；48h 同事件拦截
@@ -2232,14 +2390,22 @@ def run_once(dry_run: bool = False) -> dict:
                  if (_day_key(e), _event_sig_key(e)) == _ck),
                 None,
             )
-        # 2026-08-04 用户口径：仅强利好/强利空（bullish/bearish）推送；
-        # 弱档/中性/混合（mildly_bullish/mildly_bearish/neutral/mixed）一律不推，
-        # 覆盖 market/sector/stock、外围科技必推、科技防漏推等全部路径。
-        # 例外：watchlist 公告直通不适用（解除质押等公告方向常被判中性/弱档）。
-        if not watch_direct and j.get("direction") not in ("bullish", "bearish"):
-            logger.info(f"非强档方向({j.get('direction')})，不推: {n.get('title', '')[:40]}")
+        # H-3：持仓公告直通只保留硬公告，例行进展/股东名录不绕过质量门。
+        routine_reason = _watch_direct_routine_reason(n, j) if watch_direct else ""
+        if routine_reason:
+            logger.info(f"直通公告为低价值例行进展，不推: {n.get('title', '')[:40]}")
             if cand is not None:
-                cand["gate"] = "direction"
+                cand["gate"] = routine_reason
+            seen[n["_fp"]] = {"t": now, "pushed": False,
+                              "title": str(n.get("title", ""))[:52] + "[例行公告不推]"}
+            skipped += 1
+            continue
+        # P0-1：方向降为特征；高分硬事实可跨过 mild/neutral，低分软观点仍拦。
+        direction_reason = _direction_gate_reason(n, j, watch_direct)
+        if direction_reason:
+            logger.info(f"方向/重要性不足({j.get('direction')})，不推: {n.get('title', '')[:40]}")
+            if cand is not None:
+                cand["gate"] = direction_reason
             seen[n["_fp"]] = {"t": now, "pushed": False, "title": str(n.get("title", ""))[:60]}
             skipped += 1
             continue
@@ -2323,8 +2489,19 @@ def run_once(dry_run: bool = False) -> dict:
             skipped += 1
             continue
 
-        # 跨轮同事件拦截：48h 内已推过同事件则不再推（防多源报道时间差导致重复推送）
-        if any(_is_same_event(n["_sig"], pe) for pe in pushed_events):
+        # 跨轮同事件拦截：48h 内已推过同事件则不再推；高分新颖硬事件可升级一次。
+        same_event_hit = any(_is_same_event(n["_sig"], pe) for pe in pushed_events)
+        topic_saturated_pre = (not watch_direct
+                               and _topic_saturated(n["_sig"], pushed_events))
+        override_available, override_chain = _hard_event_override_available(
+            n, j, n["_sig"], pushed_events)
+        if override_available and (same_event_hit or topic_saturated_pre):
+            hard_event_override = True
+            hard_event_exemption = True
+            hard_event_chain = override_chain
+            logger.info(f"高分硬事件升级式放行(同事件/题材饱和): {n.get('title', '')[:50]}")
+
+        if same_event_hit and not hard_event_override:
             logger.info(f"同事件48h内已推送，跳过: {n.get('title', '')[:50]}")
             if cand is not None:
                 cand["gate"] = "same_event"
@@ -2333,10 +2510,8 @@ def run_once(dry_run: bool = False) -> dict:
             skipped += 1
             continue
 
-        # 同题材饱和拦截（2026-08-12 防偏科）：同一板块/实体 24h 内已推达上限
-        # （默认 5 条）后不再推——存储行情日 17 推实证；market 级（宏观数据/大盘）
-        # 豁免，CPI 等宏观数据永不受限。
-        if not watch_direct and _topic_saturated(n["_sig"], pushed_events):
+        # 同题材饱和拦截：保留原同链一次性豁免；高分硬事件已在上方升级放行。
+        if topic_saturated_pre and not hard_event_override:
             hard_event_chain = _hard_event_chain_key(n["_sig"], n)
             if _hard_event_topic_exemption_available(
                     n, j, n["_sig"], pushed_events):
@@ -2367,6 +2542,21 @@ def run_once(dry_run: bool = False) -> dict:
                 skipped += 1
                 continue
 
+        # P1-1：同轮同题材最多 2 条，避免同一主题批量涌出；硬事件 override 与持仓公告直通保留。
+        if round_budget_limit > 0:
+            _theme = _round_theme_key(n.get("_sig") or {})
+            _theme_count = round_theme_counts.get(_theme, 0)
+            if (not watch_direct and not hard_event_override
+                    and _theme_count >= round_budget_limit):
+                logger.info(f"同轮题材预算已满({_theme}, {round_budget_limit})，不推: {n.get('title', '')[:50]}")
+                if cand is not None:
+                    cand["gate"] = "round_budget"
+                seen[n["_fp"]] = {"t": now, "pushed": False,
+                                  "title": str(n.get("title", ""))[:52] + "[同轮题材预算不推]"}
+                skipped += 1
+                continue
+            round_theme_counts[_theme] = _theme_count + 1
+
         # P6-2：跨事件矛盾附注（近48h同主体反向已推事件）——叙事链"矛盾"环节
         opposite_note = _opposite_events_note(n["_sig"], str(j.get("direction") or ""),
                                               pushed_events)
@@ -2391,9 +2581,14 @@ def run_once(dry_run: bool = False) -> dict:
             # 2026-09-01：补存原文 title（_sig 只有去标点 title_norm，可读性差），
             # 供盘后复盘列表统一以 pushed_events 为唯一数据源时直接展示。
             # 2026-09-04 P1-3：补存 source，供每源推送贡献率审计。
-            event_record = {**n["_sig"], "dir": j.get("direction"), "t": now,
-                            "title": str(n.get("title", ""))[:60],
-                            "source": str(n.get("source", "") or "")[:30]}
+            event_record = {
+                **n["_sig"], "dir": j.get("direction"), "t": now,
+                "title": str(n.get("title", ""))[:60],
+                "source": str(n.get("source", "") or "")[:30],
+                **_pushed_decision_fields(n, j, cand, noise_reason, watch_direct,
+                                          hard_event_exemption, hard_event_chain,
+                                          hard_event_override),
+            }
             if hard_event_exemption:
                 event_record.update({"topic_exemption": True,
                                      "topic_exemption_chain": hard_event_chain})
@@ -2413,9 +2608,14 @@ def run_once(dry_run: bool = False) -> dict:
                     # 同股同类别 24h 限频登记（推送成功才计，失败下轮可重试）
                     state.setdefault("watch_announce", []).append(
                         {"key": n.get("_watch_announce_key", ""), "t": now})
-                event_record = {**n["_sig"], "dir": j.get("direction"), "t": now,
-                                "title": str(n.get("title", ""))[:60],
-                                "source": str(n.get("source", "") or "")[:30]}
+                event_record = {
+                    **n["_sig"], "dir": j.get("direction"), "t": now,
+                    "title": str(n.get("title", ""))[:60],
+                    "source": str(n.get("source", "") or "")[:30],
+                    **_pushed_decision_fields(n, j, cand, noise_reason, watch_direct,
+                                              hard_event_exemption, hard_event_chain,
+                                              hard_event_override),
+                }
                 if hard_event_exemption:
                     event_record.update({"topic_exemption": True,
                                          "topic_exemption_chain": hard_event_chain})

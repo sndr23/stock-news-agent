@@ -16,8 +16,11 @@
   → 三层近似去重 → 事件级指纹增量检测(48h)
   → 规则预筛(重要度≥0.55 或 高信号词)
   → LLM 严格判定(idx对齐/影响分/6档方向/影响范围/事件主体)
-  → 强档门槛(仅 bullish/bearish) → 同事件合并 → 跨轮同事件拦截
-  → PushPlus/企业微信 微信单条快讯(红涨绿跌)
+  → 方向解耦(强档直接放行；mildly/neutral 仅高分硬事件按可行动性放行)
+  → 噪声拦截(日报栏目/盘面播报/ETF营销/例行进展/观点复盘/重复片段)
+  → 同事件合并 + 跨源熔断别名(SIDECAR↔侧车机制) + 同轮题材预算
+  → 硬事件升级(同链一次豁免/溢出配额) → PushPlus/企业微信 微信单条快讯(红涨绿跌)
+  → pushed_events 记录 score/gate/reason/pref_score/relevance 等决策字段
 未判定/未达阈值 → 静默丢弃(记指纹) 或 挂起下轮重试(不记指纹)
 状态持久化: GitHub Gist(云端) / logs/real_time_state.json(本地)
 ```
@@ -59,6 +62,11 @@
 - **状态并发安全**：Gist 读-改-写合并，本地与云端并发不互相覆盖
 - **词边界匹配**：ST/IPO 等英文缩写词边界感知，防 STorage/nAMD 误命中（2026-08-06）
 - **红涨绿跌**：A 股惯例配色 + emoji 表达方向
+- **方向解耦（2026-11-07）**：`direction` 回归语义标签；`bullish/bearish` 直接放行，`mildly_bullish/mildly_bearish/neutral` 仅高分（≥6）硬事件按 `_candidate_actionability`（宏观数据/重大合同/硬数字+官方动作 + 可信来源）放行，低分软观点继续拦截
+- **硬事件升级（2026-11-07）**：`same_event / topic_saturated` 从纯否决改为「硬事实同链一次 override」；`_HARD_EVENT_NOVELTY_GROUPS` 增加 `capex_or_build`（拟建/建厂/算力投资），同链已消费后继续拦截
+- **噪声扩展（2026-11-07）**：`_extra_noise_reason` 覆盖 ETF 营销、例行进展公告、观点复盘、来源拼接重复片段；带硬事实（获批/营收/同比/供需/量产）的标题豁免，watchlist 硬公告直通语义保留，例行进展由 `_watch_direct_routine_reason` 单独收口
+- **同轮预算与溢出配额（2026-11-07）**：`RT_ROUND_TOPIC_LIMIT`（默认 2）限制同轮同题材推送簇，`RT_HARD_EVENT_QUOTA`（默认 2）为溢出层保留硬事件槽位，避免同时间戳批量刷屏
+- **决策留痕（2026-11-07）**：`pushed_events` 写入 `score / gate / reason / pref_score / relevance / noise_reason / watch_direct / topic_exemption_chain / hard_event_override`，支持后续精确回放与质量复盘
 
 ## 工程审查台账（2026-08-22 第三轮核查结论）
 
@@ -73,7 +81,7 @@
 ## 测试
 
 ```bash
-PUSHPLUS_TOKEN=dummy python -m pytest tests/ -q -m "unit" -p no:cacheprovider   # 当前工作区 1394 passed, 15 deselected
+PUSHPLUS_TOKEN=dummy python -m pytest tests/ -q -m "unit" -p no:cacheprovider   # 当前工作区 655 passed, 1 deselected
 ```
 
 测试需提供 `PUSHPLUS_TOKEN=dummy`（或 `WECOM_WEBHOOK`）：`scripts/real_time_push.py` 在无推送后端时抛错，部分用例依赖该环境变量。
@@ -86,11 +94,12 @@ CI 已接入全量 unit 测试门禁（`python -m pytest tests/ -q -m unit`，st
 
 ## 环境变量
 
-见 `.ENV` 模板与部署文档：`OPENROUTER_API_KEY`（LLM 判定）、`PUSHPLUS_TOKEN`/`WECOM_WEBHOOK`（推送）、`GIST_TOKEN`/`GIST_ID`（云端状态，必须同时配置；只配置一个会拒绝运行）、`RT_PUSH_MODE`（strict/standard/loose）、`RT_ALWAYS_ON`、`RT_MAX_CANDIDATES`、`RT_POLL_SECONDS`。
+见 `.ENV` 模板与部署文档：`OPENROUTER_API_KEY`（LLM 判定）、`PUSHPLUS_TOKEN`/`WECOM_WEBHOOK`（推送）、`GIST_TOKEN`/`GIST_ID`（云端状态，必须同时配置；只配置一个会拒绝运行）、`RT_PUSH_MODE`（strict/standard/loose）、`RT_ALWAYS_ON`、`RT_MAX_CANDIDATES`、`RT_POLL_SECONDS`、`RT_HARD_EVENT_QUOTA`（溢出层硬事件保留槽位，默认 2）、`RT_ROUND_TOPIC_LIMIT`（同轮同题材推送上限，默认 2）。后两项在云端可配置为 Actions Secret，未配置时走代码默认值。
 
 ## 分析报告
 
 - **资讯覆盖扩展与硬信号研究**：[docs/资讯覆盖扩展与硬信号事件研究_20260822.html](docs/资讯覆盖扩展与硬信号事件研究_20260822.html)（2026-08-22）
 - **数据源加固方案**：[docs/数据源加固方案_20260822.md](docs/数据源加固方案_20260822.md)（2026-08-22）
+- **推送质量修复（2026-11-07）**：方向解耦 / 硬事件 override / 噪声扩展 / 跨源熔断别名 / 同轮题材预算 / 溢出排序配额 / 决策留痕；13 个新增回归用例见 `tests/test_push_quality_fixes_20261106.py`
 
 > 量化相关分析报告（项目深度分析/全链路审计/择时系统说明等）已随量化层迁移出本库，见私有库 `sndr23/chinext-timing`。

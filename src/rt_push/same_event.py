@@ -525,6 +525,8 @@ _HARD_EVENT_NOVELTY_GROUPS = (
     ("price_change", ("涨价", "提价", "降价")),
     ("capacity_expansion", ("扩产", "扩建", "产能扩张", "新增产能",
                              "产能翻倍", "产能提升", "产能释放")),
+    ("capex_or_build", ("拟建", "新建工厂", "建厂", "投资建设",
+                        "算力投资", "计划算力投资")),
     ("buyback_completion", ("回购完成", "完成回购", "回购注销", "注销回购股份")),
     ("regulatory_action", ("立案", "立案调查", "行政处罚", "监管处罚")),
     ("delisting", ("退市", "终止上市")),
@@ -686,22 +688,6 @@ def _title_has_entity(news: dict, title: str) -> bool:
         if 2 <= len(head) <= 12:
             return True
     return False
-
-
-def _candidate_sort_key(x: dict) -> tuple:
-    """候选择优排序键（溢出截断时用）：高信号 > 宏观 > 完整标题 > 实质版 > 预筛分
-
-    2026-09-07 标题党治理：同层内实质版（实体+数字+增量信息）优先，
-    纯情绪化标题沉底——多源同事件各措辞竞逐最后槽位时，实质版胜出。
-    截断标题只在同一优先层内沉底，避免候选溢出时挤掉高信号/宏观/实质版条目。
-    """
-    return (
-        1 if x.get("_hit_signal") else 0,
-        1 if _is_macro_policy(x) else 0,
-        1 if not x.get("_truncated") else 0,
-        _headline_quality(x),
-        x["_pref_score"],
-    )
 
 
 def _topic_saturated(sig: dict, pushed_events: list) -> bool:
@@ -890,6 +876,25 @@ def _same_event_cross_family(ctx: _SameEventCtx) -> bool:
     return False
 
 
+def _market_circuit_breaker_alias(sig_a: dict, sig_b: dict) -> bool:
+    # 2026-11-06 live Gist 实证：SIDECAR / 侧车机制 是同一韩股熔断机制的跨源别名。
+    ta = str(sig_a.get("title_norm") or "").upper()
+    tb = str(sig_b.get("title_norm") or "").upper()
+    a_side = "SIDECAR" in ta or "侧车机制" in ta
+    b_side = "SIDECAR" in tb or "侧车机制" in tb
+    if not (a_side and b_side):
+        return False
+    ent_a = {_normalize_entity(str(e)) for e in _as_list(sig_a.get("entities")) if e}
+    ent_b = {_normalize_entity(str(e)) for e in _as_list(sig_b.get("entities")) if e}
+    ent_a.update(_normalize_entity(str(e)) for e in _as_list(sig_a.get("stocks")) if e)
+    ent_b.update(_normalize_entity(str(e)) for e in _as_list(sig_b.get("stocks")) if e)
+    market_anchor = (
+        ("KOSPI" in ta and "KOSPI" in tb)
+        or ("韩国交易所" in ta and "韩国交易所" in tb)
+    )
+    return bool(ent_a & ent_b) or market_anchor
+
+
 def _is_same_event(sig_a: dict, sig_b: dict) -> bool:
     """判断两个推送级事件签名是否指向同一事件（满足其一即同事件）
 
@@ -921,6 +926,8 @@ def _is_same_event(sig_a: dict, sig_b: dict) -> bool:
         但均含"纳指"且方向一致）
     （板块行情/宏观数据/央行政策/实体锚定等增量规则见各规则函数内注释）
     """
+    if _market_circuit_breaker_alias(sig_a, sig_b):
+        return True
     ctx = _same_event_ctx(sig_a, sig_b)
     if _same_event_core_facts(ctx):
         return True

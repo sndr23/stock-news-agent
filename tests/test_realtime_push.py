@@ -934,21 +934,18 @@ class TestRunOnce:
             "推送失败不得标记 pushed=True（需下轮重试）"
         assert saved["pushed_events"] == saved["pushed_events"]  # 不新增已推事件
 
-    def test_only_strong_direction_pushed(self, monkeypatch, tmp_path):
-        """2026-08-04 用户口径：仅强利好/强利空推送；弱档/中性/混合不推"""
+    def test_high_score_macro_mild_direction_pushed(self, monkeypatch, tmp_path):
+        """P0-1：高分宏观硬事件不应因方向标签为 mildly_bullish 被漏推。"""
         self._setup(monkeypatch, tmp_path, {"code": 200, "msg": "ok"})
-        # 覆盖 LLM 判定为弱档（push=True 但 direction=mildly_bullish）→ 必须不推
         monkeypatch.setattr(rtp, "_llm_judge", lambda items, **kw: [{
             "push": True, "score": 9, "direction": "mildly_bullish", "scope": "market",
             "sectors": [], "entities": ["央行"], "is_leader_stock": False,
-            "reason": "弱档"} for _ in items])
+            "reason": "降准硬数据"} for _ in items])
         stats = rtp.run_once(dry_run=False)
-        assert stats["pushed"] == 0, "弱档方向不得推送"
-        assert TestRunOnce._SENT == [], "弱档方向不得发送"
+        assert stats["pushed"] == 1, "高分宏观硬事件不得被方向标签拦下"
+        assert len(TestRunOnce._SENT) == 1
         saved = json.loads((tmp_path / "real_time_state.json").read_text(encoding="utf-8"))
-        # 已判定的弱档条目应记录指纹（pushed=False），避免下轮重复送 LLM
-        assert all(not r.get("pushed") for r in saved["seen"].values())
-        assert saved["seen"], "弱档已判定条目应落指纹（pushed=False）"
+        assert any(r.get("pushed") for r in saved["seen"].values())
 
 
 # ============================================================

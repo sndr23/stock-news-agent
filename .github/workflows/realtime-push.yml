@@ -59,6 +59,10 @@ jobs:
       RT_ALWAYS_ON: "1"
       # 单轮进入 LLM 判定的候选条数上限
       RT_MAX_CANDIDATES: "40"
+      # 同轮同题材推送上限（2026-11-07 推送质量修复）：默认 2，降低同时间戳批量刷屏
+      RT_ROUND_TOPIC_LIMIT: ${{ secrets.RT_ROUND_TOPIC_LIMIT || '2' }}
+      # 溢出层硬事件保留槽位（2026-11-07）：默认 2，硬事实优先于软观点
+      RT_HARD_EVENT_QUOTA: ${{ secrets.RT_HARD_EVENT_QUOTA || '2' }}
       # 全局日推送上限（审计 3.2）：0=不启用；触顶后仅高信号条目仍可推送
       RT_MAX_PUSH_PER_DAY: ${{ secrets.RT_MAX_PUSH_PER_DAY }}
 

@@ -413,18 +413,18 @@ class TestRunOnceE2E:
         assert stats["pushed"] == 2
         assert stats["new"] == 2
 
-    def test_non_strong_direction_not_pushed(self, monkeypatch):
+    def test_high_score_macro_mild_direction_pushed(self, monkeypatch):
         news_list = [
             {"title": "央行宣布降准0.5个百分点", "content": "释放长期资金约1万亿",
              "source": "财联社电报", "published_at": "2026-08-13 10:00:00",
              "category": "news", "sentiment": "neutral"},
         ]
         _e2e_patch(monkeypatch, news_list)
-        # LLM 判 mildly_bullish（弱档）→ 强档门槛拦截，不推
+        # P0-1：高分宏观硬事件即使 mildly_bullish 也应通过方向闸门。
         monkeypatch.setattr(rtp, "_call_llm_api", _e2e_fake_llm(push=True, direction="mildly_bullish", scope="market"))
         stats = rtp.run_once(dry_run=True)
-        assert stats["pushed"] == 0
-        assert stats["skipped"] == 1
+        assert stats["pushed"] == 1
+        assert stats["skipped"] == 0
 
     def test_llm_rejected_not_pushed(self, monkeypatch):
         news_list = [
