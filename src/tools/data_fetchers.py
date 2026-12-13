@@ -1124,10 +1124,24 @@ def _fetch_yjyg_signal():
 # 并行获取器 (改进版: 每源独立超时, 失败源隔离)
 # ============================================================
 
+_LAST_FETCH_STATUS = {}
+
+
+def get_last_fetch_status() -> dict:
+    """返回最近一次 _parallel_fetch 的 ``{label: ok|failed}`` 状态副本。"""
+    return dict(_LAST_FETCH_STATUS)
+
+
 def _parallel_fetch(tasks: dict, per_source_timeout: int = 30, total_timeout: int = 120):
-    """并行获取多个数据源，每个源独立超时，失败源不影响其他源"""
+    """并行获取多个数据源，每个源独立超时，失败源不影响其他源。
+
+    返回值保持原有 ``{label: list}`` 形态，调用方无需改动；失败与"成功但为空"
+    的差异另存于模块级 ``_LAST_FETCH_STATUS``，由健康记录消费。
+    """
+    global _LAST_FETCH_STATUS
     results = {}
     failed_sources = []
+    status = {}
     max_workers = max(min(len(tasks), 4), 2)  # 至少 2 个 worker，单任务也并行
     executor = ThreadPoolExecutor(max_workers=max_workers)
     futures = {executor.submit(fn): label for fn, label in tasks.items()}
@@ -1139,10 +1153,12 @@ def _parallel_fetch(tasks: dict, per_source_timeout: int = 30, total_timeout: in
                 result = future.result(timeout=per_source_timeout)
                 # 防御返回 None
                 results[label] = result if isinstance(result, list) else []
+                status[label] = "ok"
                 logger.info(f"{label}: 获取成功, {len(results[label])}条")
             except Exception as e:
                 failed_sources.append(label)
                 results[label] = []
+                status[label] = "failed"
                 logger.warning(f"{label}: 获取失败 - {e}")
     except Exception as e:
         logger.warning(f"并行获取部分超时: {e}")
@@ -1152,6 +1168,7 @@ def _parallel_fetch(tasks: dict, per_source_timeout: int = 30, total_timeout: in
                 future.cancel()
                 failed_sources.append(label)
                 results[label] = []
+                status[label] = "failed"
     finally:
         # cancel_futures=True 取消未启动的任务（Python 3.9+）
         try:
@@ -1162,6 +1179,9 @@ def _parallel_fetch(tasks: dict, per_source_timeout: int = 30, total_timeout: in
     if failed_sources:
         logger.warning(f"以下数据源失败: {failed_sources}")
 
+    for label in tasks.values():
+        status.setdefault(label, "failed")
+    _LAST_FETCH_STATUS = status
     return results
 
 
@@ -1252,11 +1272,14 @@ def get_hs300_constituents() -> dict:
 # 源健康状态（2026-09-07 P1）：区分"没新闻"和"源挂了"
 # ============================================================
 # 每源最近拉取结果落本地状态（logs/source_health.json，已被 .gitignore 排除）：
-# {label: {"t": "YYYY-MM-DD HH:MM:SS", "count": int, "streak": int, "last_alert": str}}
+# {label: {"t": "YYYY-MM-DD HH:MM:SS", "count": int, "streak": int,
+#          "last_alert": str, "status": "ok|failed", "failed_streak": int}}
 #   t        = 最近一轮记录时间
 #   count    = 最近一轮拉取条数（0=空）
 #   streak   = 连续空轮数（count==0 时 +1，非空清零）
 #   last_alert = 上次告警时间（供推送侧同源 24h 限频）
+#   status   = 最近一轮抓取状态；failed 表示异常/超时，不等于源端无数据
+#   failed_streak = 连续抓取失败轮数
 # 注意：GitHub Actions 每轮全新环境，本地状态不跨轮保留——云端每轮 streak ≤1
 # 不会误报；"连续空轮"统计主要在本地 --loop 常驻模式生效。
 SOURCE_HEALTH_PATH = Path(__file__).resolve().parent.parent.parent / "logs" / "source_health.json"
@@ -1285,29 +1308,60 @@ def save_source_health(health: dict, path=None) -> None:
         logger.warning(f"源健康状态写入失败: {e}")
 
 
-def record_source_health(results: dict, path=None, now=None) -> dict:
-    """记录本轮每源拉取结果，更新连续空轮数，落本地状态并返回最新状态。
+def record_source_health(results: dict, path=None, now=None, statuses=None) -> dict:
+    """记录本轮每源拉取结果，区分抓取失败与成功但为空。
 
-    results 为 _parallel_fetch 的 {label: list} 输出——失败源也会以空列表
-    出现，因此异常/超时与"真没数据"统一按空轮计。
+    results 保持 _parallel_fetch 的 ``{label: list}`` 形态；调用方可显式传入
+    statuses（``{label: "ok|failed"}``）。未传时使用该函数最近一次写入的
+    ``_LAST_FETCH_STATUS``；无法获得状态时按 ``ok`` 处理，兼容既有调用与测试。
     """
     if not isinstance(results, dict):
         return load_source_health(path)
     now = now or datetime.now(BJT)
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     health = load_source_health(path)
+    status_map = statuses if isinstance(statuses, dict) else _LAST_FETCH_STATUS
     for label, data in results.items():
         count = len(data) if isinstance(data, list) else 0
         prev = health.get(label) if isinstance(health.get(label), dict) else {}
+        status = str(status_map.get(label) or "ok")
+        if status not in ("ok", "failed"):
+            status = "ok"
         streak = 0 if count > 0 else int(prev.get("streak", 0) or 0) + 1
+        failed_streak = (int(prev.get("failed_streak", 0) or 0) + 1
+                         if status == "failed" else 0)
         health[label] = {
             "t": now_str,
             "count": count,
             "streak": streak,
             "last_alert": str(prev.get("last_alert", "") or ""),
+            "status": status,
+            "failed_streak": failed_streak,
         }
     save_source_health(health, path)
     return health
+
+
+def merge_source_health(local: dict, remote: dict) -> dict:
+    """按源合并本地与远端健康状态，避免 CI 每轮丢失连续失败计数。
+
+    每源只保留最近一次记录；本地记录更新时采用本地，远端更新时沿用远端。
+    旧格式缺少 status/failed_streak 时按兼容值补齐。
+    """
+    merged = {}
+    for health in (remote or {}, local or {}):
+        if not isinstance(health, dict):
+            continue
+        for label, entry in health.items():
+            if not isinstance(entry, dict):
+                continue
+            entry = dict(entry)
+            entry.setdefault("status", "ok")
+            entry.setdefault("failed_streak", 0)
+            current = merged.get(label)
+            if current is None or str(entry.get("t", "")) >= str(current.get("t", "")):
+                merged[label] = entry
+    return merged
 
 
 # ============================================================
@@ -1339,7 +1393,14 @@ def get_stock_news(data_mode: str = "live") -> list:
     # 源健康记录（2026-09-07 P1）：每源本轮拉取结果落本地状态，供推送主循环
     # 统计"单源连续空轮"告警。记录失败不影响抓取主流程。
     try:
-        record_source_health(results)
+        health = record_source_health(results, statuses=get_last_fetch_status())
+        try:
+            from scripts.real_time_push import sync_source_health_remote
+            health = sync_source_health_remote(health)
+            save_source_health(health)
+        except ImportError:
+            # 独立调用 data_fetchers（如批处理/测试）时不需要 Gist 同步。
+            pass
     except Exception as e:
         logger.warning(f"源健康记录失败(不影响抓取): {e}")
 

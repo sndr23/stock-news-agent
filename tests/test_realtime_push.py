@@ -438,6 +438,33 @@ class TestLlmJudge:
         assert judges[0]["entities"] == ["央行"]
         assert judges[1]["push"] is False
 
+    def test_decision_status_uncertain_never_pushes(self):
+        j = rtp._format_llm_judge_result(
+            {"title": "某公司或签订重大合同"},
+            {"push": True, "score": 8, "direction": "bullish", "scope": "sector",
+             "decision_status": "uncertain", "confidence": "low", "reason": "仅有计划表述"},
+        )
+        assert j["push"] is False
+        assert j["decision_status"] == "uncertain"
+        assert j["confidence"] == "low"
+
+    def test_legacy_push_output_gets_decision_defaults(self):
+        j = rtp._format_llm_judge_result(
+            {"title": "央行宣布降准"},
+            {"push": True, "score": 9, "direction": "bullish", "scope": "market"},
+        )
+        assert j["push"] is True
+        assert j["decision_status"] == "push"
+        assert j["confidence"] == ""
+
+    def test_prompt_includes_evidence_contract(self):
+        p = rtp._build_llm_user_prompt([
+            {"_judge_idx": 0, "title": "测试", "content": "正文",
+             "published_at": "2026-12-13 10:00:00", "source": "财联社电报"}
+        ])
+        assert "只使用输入字段中的证据" in p
+        assert '"source": "财联社电报"' in p
+
     def test_batch_failure_hangs_items_for_retry(self, monkeypatch):
         """批次异常 → 整批挂起（judged=False）：不推、不落指纹，下轮重新送 LLM 判定。
 

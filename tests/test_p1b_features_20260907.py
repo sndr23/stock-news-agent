@@ -117,6 +117,91 @@ class TestRecordSourceHealth:
     def test_non_dict_results_returns_current(self, tmp_path):
         assert df.record_source_health(None, path=tmp_path / "x.json") == {}
 
+    def test_failed_and_success_empty_are_distinct(self, tmp_path):
+        path = tmp_path / "source_health.json"
+        h = df.record_source_health(
+            {"A": [], "B": []}, path=path,
+            statuses={"A": "failed", "B": "ok"})
+        assert h["A"]["status"] == "failed"
+        assert h["A"]["failed_streak"] == 1
+        assert h["B"]["status"] == "ok"
+        assert h["B"]["failed_streak"] == 0
+
+    def test_failed_streak_resets_after_success(self, tmp_path):
+        path = tmp_path / "source_health.json"
+        df.record_source_health({"A": []}, path=path, statuses={"A": "failed"})
+        df.record_source_health({"A": []}, path=path, statuses={"A": "failed"})
+        h = df.record_source_health({"A": []}, path=path, statuses={"A": "ok"})
+        assert h["A"]["failed_streak"] == 0
+
+
+class TestParallelFetchStatus:
+    def test_failure_and_empty_success_are_observable(self):
+        def failed_source():
+            raise RuntimeError("boom")
+
+        def empty_source():
+            return []
+
+        result = df._parallel_fetch({failed_source: "失败源", empty_source: "空源"},
+                                    per_source_timeout=2, total_timeout=5)
+        status = df.get_last_fetch_status()
+        assert result == {"失败源": [], "空源": []}
+        assert status == {"失败源": "failed", "空源": "ok"}
+
+
+class TestRemoteSourceHealth:
+    def test_merge_keeps_latest_entry_per_source(self):
+        local = {"A": {"t": "2026-12-13 10:00:00", "count": 0,
+                       "failed_streak": 2, "status": "failed"}}
+        remote = {
+            "A": {"t": "2026-12-13 09:30:00", "count": 3,
+                  "failed_streak": 0, "status": "ok"},
+            "B": {"t": "2026-12-13 09:30:00", "count": 0,
+                  "failed_streak": 1, "status": "failed"},
+        }
+        merged = df.merge_source_health(local, remote)
+        assert merged["A"]["failed_streak"] == 2
+        assert merged["B"]["status"] == "failed"
+
+    def test_remote_sync_uses_existing_gist_helpers(self, monkeypatch):
+        monkeypatch.setenv("GIST_TOKEN", "token")
+        monkeypatch.setenv("GIST_ID", "gid")
+        remote = {"A": {"t": "2026-12-13 09:30:00", "count": 0,
+                        "failed_streak": 5, "status": "failed"}}
+        saved = {}
+        monkeypatch.setattr("src.strategy.state_io.read_gist_json",
+                            lambda *a, **k: remote)
+        monkeypatch.setattr(rtp, "patch_gist_file",
+                            lambda name, content, token, gist_id, **k:
+                            saved.update({"name": name, "content": content}))
+        merged = rtp.sync_source_health_remote({
+            "A": {"t": "2026-12-13 10:00:00", "count": 0,
+                  "failed_streak": 6, "status": "failed"},
+            "B": {"t": "2026-12-13 10:00:00", "count": 2,
+                  "failed_streak": 0, "status": "ok"},
+        })
+        assert merged["A"]["failed_streak"] == 6
+        assert merged["B"]["status"] == "ok"
+        assert saved["name"] == "source_health.json"
+
+    def test_local_sync_persists_merged_state(self, monkeypatch, tmp_path):
+        path = tmp_path / "source_health.json"
+        monkeypatch.setattr(df, "SOURCE_HEALTH_PATH", path)
+        monkeypatch.setattr(rtp, "load_source_health",
+                            lambda: {"A": {"t": "2026-12-13 09:30:00", "count": 0,
+                                           "failed_streak": 4, "status": "failed"}})
+        monkeypatch.setattr(rtp, "sync_source_health_remote",
+                            lambda health: {**health, "B": {
+                                "t": "2026-12-13 10:00:00", "count": 2,
+                                "failed_streak": 0, "status": "ok"}})
+        monkeypatch.setattr(rtp, "save_source_health",
+                            lambda health: path.write_text(json.dumps(health), encoding="utf-8"))
+        merged = rtp.sync_source_health_local()
+        assert merged["A"]["failed_streak"] == 4
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["B"]["status"] == "ok"
+
 
 class TestEvaluateSourceHealthAlerts:
     """real_time_push.evaluate_source_health_alerts：阈值/限频/市场静默"""
@@ -142,6 +227,25 @@ class TestEvaluateSourceHealthAlerts:
         health["东财快讯"] = {**health["东财快讯"], "count": 0, "streak": 9}
         assert rtp.evaluate_source_health_alerts(health) == []
 
+    def test_all_sources_failed_is_not_market_silence(self):
+        health = self._health(streak=9)
+        health["财联社电报"] = {
+            **health["财联社电报"], "count": 0, "streak": 9,
+            "status": "failed", "failed_streak": 9,
+        }
+        health["东财快讯"] = {
+            **health["东财快讯"], "count": 0, "streak": 9,
+            "status": "failed", "failed_streak": 9,
+        }
+        alerts = rtp.evaluate_source_health_alerts(health)
+        assert len(alerts) == 2
+        assert all("抓取失败" in msg for _, msg in alerts)
+
+    def test_success_empty_alert_text_is_not_failure(self):
+        alerts = rtp.evaluate_source_health_alerts(self._health(streak=6))
+        assert len(alerts) == 1
+        assert "抓取成功但无数据" in alerts[0][1]
+
     def test_rate_limited_within_24h(self):
         alerts = rtp.evaluate_source_health_alerts(
             self._health(streak=8, last_alert=_now_str(offset_hours=2)))
@@ -166,6 +270,7 @@ class TestPushSourceHealthAlerts:
 
     def test_alert_pushed_and_last_alert_saved(self, monkeypatch):
         sent = []
+        monkeypatch.setattr(rtp, "sync_source_health_remote", lambda health: health)
         monkeypatch.setattr(rtp, "_send_alert_item",
                             lambda cfg, t, c: sent.append((t, c)) or {"code": 200})
         saved = {}
@@ -188,6 +293,7 @@ class TestPushSourceHealthAlerts:
         assert n == 0 and not sent and not saved
 
     def test_push_failure_keeps_retry_next_round(self, monkeypatch):
+        monkeypatch.setattr(rtp, "sync_source_health_remote", lambda health: health)
         monkeypatch.setattr(rtp, "_send_alert_item",
                             lambda cfg, t, c: {"code": 500, "msg": "err"})
         saved = {}

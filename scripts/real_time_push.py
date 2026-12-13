@@ -73,7 +73,9 @@ logger = logging.getLogger("real_time_push")
 # ============================================================
 from src.tools.data_fetchers import (get_stock_news, get_market_signals,
                                      get_announcements, dedup_news_3layer)  # 多源聚合抓取 + 三层近似去重
-from src.tools.data_fetchers import load_source_health, save_source_health  # 源健康状态（P1 源健康告警）
+from src.tools.data_fetchers import (  # 源健康状态（P1 源健康告警）
+    load_source_health, save_source_health, merge_source_health,
+)
 from src.tools.calculators import (
     calculate_prefilter_importance,   # 预筛评分
     _extract_core_numbers,            # 核心金额提取
@@ -144,6 +146,7 @@ from src.rt_push.same_event import (  # noqa: F401
     _DEAL_ACTION_WORDS,
     _DEAL_AMOUNT_RE,
     _is_major_deal_event,
+    _is_completed_major_deal_event,
     _hard_event_novelty_facts,
     _HARD_EVENT_NOVELTY_GROUPS,
     _CAPACITY_COMPOUND_MARKERS,
@@ -325,28 +328,37 @@ def evaluate_source_health_alerts(health: dict, now: datetime | None = None) -> 
     """从源健康状态生成待推送告警，返回 [(源名, 告警文案)]。
 
     规则：
-    - 单源连续空轮数 >= SOURCE_HEALTH_ALERT_STREAK 才告警（文案含源名与连续空轮数）；
+    - 抓取失败与成功但为空分开处理：失败连续 >= 阈值时优先告警；
+    - 成功但连续空轮数 >= SOURCE_HEALTH_ALERT_STREAK 才告警（文案含源名与连续空轮数）；
     - 同源 SOURCE_HEALTH_ALERT_INTERVAL_HOURS 小时内已告警过则跳过（24h 限频）；
-    - 本轮全部源拉取均为空 = 市场静默（非交易时段正常现象），不告警。
+    - 本轮全部源成功但均为空 = 市场静默（非交易时段正常现象），不告警；
+      如果全部源均失败，仍必须告警，不能伪装成市场静默。
     """
     now = now or datetime.now(BJT)
     entries = {k: v for k, v in (health or {}).items() if isinstance(v, dict)}
     if not entries:
         return []
     counts = {k: int(v.get("count", 0) or 0) for k, v in entries.items()}
-    if all(c == 0 for c in counts.values()):
-        return []  # 市场静默：全源同时空，非单源故障
+    statuses = {k: str(v.get("status") or "ok") for k, v in entries.items()}
+    if all(c == 0 and statuses[k] != "failed" for k, c in counts.items()):
+        return []  # 市场静默：全部源抓取成功但无数据，非单源故障
     alerts = []
     for label, e in entries.items():
         streak = int(e.get("streak", 0) or 0)
-        if streak < SOURCE_HEALTH_ALERT_STREAK:
+        failed_streak = int(e.get("failed_streak", 0) or 0)
+        failed = statuses[label] == "failed"
+        effective_streak = failed_streak if failed else streak
+        if effective_streak < SOURCE_HEALTH_ALERT_STREAK:
             continue
         last = _parse_bjt(e.get("last_alert", ""))
         if last and (now - last) < timedelta(hours=SOURCE_HEALTH_ALERT_INTERVAL_HOURS):
             continue
+        if failed:
+            detail = f"已连续 {failed_streak} 轮抓取失败（最近记录 {e.get('t', '')}）"
+        else:
+            detail = f"已连续 {streak} 轮抓取成功但无数据（最近记录 {e.get('t', '')}）"
         alerts.append((label,
-                       f"⚠️ 源健康告警：数据源「{label}」已连续 {streak} 轮拉取为空"
-                       f"（最近记录 {e.get('t', '')}），可能故障，请人工检查。"))
+                       f"⚠️ 源健康告警：数据源「{label}」{detail}，可能故障，请人工检查。"))
     return alerts
 
 
@@ -380,10 +392,63 @@ def push_source_health_alerts(push_config: dict, dry_run: bool = False,
                 logger.error(f"源健康告警推送失败（下轮重试）: {msg} | {result}")
         if sent:
             save_source_health(health)
+            sync_source_health_remote(health)
         return sent
     except Exception as e:
         logger.warning(f"源健康告警检查异常(不影响主流程): {e}")
         return 0
+
+
+def _source_health_state_key() -> str:
+    """源健康状态在 Gist 中的独立文件名（不复用主状态体积）。"""
+    return "source_health.json"
+
+
+def sync_source_health_remote(local: dict) -> dict:
+    """把源健康状态与 Gist 版本合并后写回，失败时保留本地结果。
+
+    源健康依赖跨轮计数，不能只写 GitHub Actions 临时文件系统。这里沿用项目
+    现有 GIST_TOKEN/GIST_ID 与 patch_gist_file；未配置 Gist 时静默使用本地模式。
+    """
+    local = local if isinstance(local, dict) else {}
+    try:
+        token, gist_id = get_gist_config()
+        if not token or not gist_id:
+            return local
+        from src.strategy.state_io import read_gist_json
+        remote = read_gist_json(_source_health_state_key(), token, gist_id,
+                                strict=False, user_agent="stock-news-agent-source-health")
+        merged = merge_source_health(local, remote)
+        patch_gist_file(_source_health_state_key(), json.dumps(merged, ensure_ascii=False),
+                        token, gist_id)
+        return merged
+    except Exception as e:
+        logger.warning(f"源健康状态 Gist 同步失败，使用本地状态: {e}")
+        return local
+
+
+def sync_source_health_local() -> dict:
+    """启动一轮前从 Gist 拉取并合并源健康状态，供告警与失败计数复用。"""
+    local = load_source_health()
+    health = sync_source_health_remote(local)
+    if health != local:
+        save_source_health(health)
+    return health
+
+
+def _fetch_status_summary() -> str:
+    """返回本轮新闻源成功/失败摘要；无状态时返回空字符串。"""
+    try:
+        from src.tools.data_fetchers import get_last_fetch_status
+        fetch_status = get_last_fetch_status()
+    except Exception:
+        return ""
+    failed = sorted(k for k, v in fetch_status.items() if v == "failed")
+    ok = sorted(k for k, v in fetch_status.items() if v == "ok")
+    if not failed and not ok:
+        return ""
+    return (f"成功 {len(ok)} 个, 失败 {len(failed)} 个"
+            + (f"；失败源={failed}" if failed else ""))
 
 # ============================================================
 # 阈值模式
@@ -619,7 +684,8 @@ def _candidate_actionability(x: dict) -> int:
     if not source or "自媒体" in source:
         return 0
     text = f"{x.get('title', '')} {x.get('content', '')}"
-    if _hard_event_novelty_facts(x) or _is_macro_data_release(text) or _is_major_deal_event(text):
+    if (_hard_event_novelty_facts(x) or _is_macro_data_release(text)
+            or _is_completed_major_deal_event(text)):
         return 1
     if _HARD_NUMBER_RE.search(text) and any(m in text for m in _OFFICIAL_ACTION_MARKERS):
         return 1
@@ -654,7 +720,8 @@ def _extra_noise_reason(news: dict, judge: dict) -> str:
     # P0-3：只挂在原规则最后一层，既有栏目/指数/盘面/播报体语义保持不变。
     title = str(news.get("title") or "")
     hard_fact = bool(_candidate_actionability(news)) or bool(_hard_event_novelty_facts(news))
-    hard_fact = hard_fact or _is_macro_data_release(title) or _is_major_deal_event(title)
+    hard_fact = (hard_fact or _is_macro_data_release(title)
+                 or _is_completed_major_deal_event(title))
     watch_name = str(news.get("name") or "")
     watch_announce = bool(news.get("_watch_announce"))
     routine_announce = "进展公告" in title and "回购股份方案" not in title
@@ -730,6 +797,8 @@ def _pushed_decision_fields(n: dict, j: dict, cand: dict, noise_reason,
                             hard_event_chain: str, hard_event_override: bool) -> dict:
     return {
         "score": j.get("score"),
+        "decision_status": str(j.get("decision_status") or ""),
+        "confidence": str(j.get("confidence") or ""),
         "gate": "pushed",
         "reason": str(j.get("reason") or "")[:120],
         "pref_score": _to_float(n.get("_pref_score", 0)),
@@ -766,7 +835,7 @@ def _is_noise_push(news: dict, judge: dict, leader_watchlist: set) -> str:
             if m in rest:
                 rest = rest.replace(m, "")
         if any(m in title for m in _DAILY_COLUMN_MARKERS):
-            if not (_is_macro_data_release(rest) or _is_major_deal_event(rest)
+            if not (_is_macro_data_release(rest) or _is_completed_major_deal_event(rest)
                     or _hit_watchlist(news, leader_watchlist)):
                 return "日报栏目"
             return ""
@@ -776,7 +845,7 @@ def _is_noise_push(news: dict, judge: dict, leader_watchlist: set) -> str:
         # 但"栏目内嵌重大事件"仍放行（2026-08-13 语义）：CPI 数据发布、龙头
         # 大额经营事件不得因含"跳水/涨停"盘面词被误杀（test_fix_20260813 回归）。
         if has_signal_keyword(rest) or _is_macro_data_release(rest):
-            if not (_is_macro_data_release(rest) or _is_major_deal_event(rest)
+            if not (_is_macro_data_release(rest) or _is_completed_major_deal_event(rest)
                     or _hit_headline_entity(rest)):
                 if _is_index_move_text(rest) or _is_intraday_move_text(rest):
                     return "栏目汇总"
@@ -2063,7 +2132,7 @@ def _quiet_hours_exempt_reason(news: dict, judge: dict,
     text = f"{news.get('title', '')} {news.get('content', '')}"
     if _is_macro_data_release(text):
         return "宏观数据发布"
-    if _is_major_deal_event(text):
+    if _is_completed_major_deal_event(text):
         return "硬事件"
     if (str(judge.get("direction") or "") == "bearish"
             and _to_float(judge.get("score", 0)) >= 7):
@@ -2122,6 +2191,12 @@ def run_once(dry_run: bool = False) -> dict:
         logger.warning("自选龙头名单 watchlist.json 为空，龙头放行退化为 LLM is_leader_stock 单通道"
                        "（如需盘面异动龙头放行/科技龙头兜底双通道，请填入关注名单）")
 
+    # 抓取前先合并上一轮持久化的源健康状态，避免用过期状态推送告警。
+    try:
+        sync_source_health_local()
+    except Exception as e:
+        logger.warning(f"源健康状态预同步异常(不影响主流程): {e}")
+
     # 1. 多源聚合抓取：6 大新闻源 + 龙虎榜/业绩预告信号
     # 注意: get_stock_news/get_market_signals 是 LangChain @tool 包装的
     # StructuredTool 实例，需用 .func 取原始函数调用
@@ -2132,6 +2207,9 @@ def run_once(dry_run: bool = False) -> dict:
     except Exception as e:
         logger.error(f"多源新闻抓取失败: {e}", exc_info=True)
         news_list = []
+    fetch_summary = _fetch_status_summary()
+    if fetch_summary:
+        logger.info(f"新闻源状态: {fetch_summary}")
     try:
         signals = get_market_signals.func()
     except Exception as e:
@@ -2152,9 +2230,13 @@ def run_once(dry_run: bool = False) -> dict:
                     f"（其中 watchlist 直通 {n_direct} 条）")
 
     # 源健康告警（2026-09-07 P1）：区分"没新闻"与"源挂了"——单源连续多轮空
-    # 推送告警（同源 24h 限频），全源同时空视为市场静默不告警。
-    # 检查异常只记日志，不影响主推送流程。
-    push_source_health_alerts(push_config, dry_run=dry_run)
+    # 或抓取失败推送告警（同源 24h 限频），全源成功但为空视为市场静默。
+    # 抓取后由 data_fetchers 写入本轮状态；这里直接读取并告警。
+    try:
+        source_health = load_source_health()
+        push_source_health_alerts(push_config, dry_run=dry_run, health=source_health)
+    except Exception as e:
+        logger.warning(f"源健康状态同步/告警异常(不影响主流程): {e}")
 
     # 跨源近似去重（URL/精确标题之外补一层 SimHash）：同一事件不同措辞的多源
     # 报道先在入口收敛，避免各自进指纹/候选、重复消耗 LLM 判定 token。
@@ -2381,6 +2463,8 @@ def run_once(dry_run: bool = False) -> dict:
             _cand_seen.add(_ck)
             cand = {**n.get("_sig", {}), "dir": _dir0, "t": now, "pushed": False,
                     "score": j.get("score"),
+                    "decision_status": str(j.get("decision_status") or ""),
+                    "confidence": str(j.get("confidence") or ""),
                     "reason": str(j.get("reason") or "")[:60],
                     "source": str(n.get("source") or "")[:30]}
             state.setdefault("candidate_events", []).append(cand)

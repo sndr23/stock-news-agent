@@ -1129,6 +1129,11 @@ _DEAL_ACTION_WORDS = [
     "大额订单", "重大合同", "重大工程", "建厂", "投建", "投产", "扩产", "扩建",
     "重启", "量产", "增资", "落地",
 ]
+_FORWARD_DEAL_WORDS = (
+    "有望", "拟", "计划", "预计", "预期", "筹备", "考虑", "或将", "可能",
+    "洽谈", "磋商", "研究", "推进",
+)
+_DEAL_CLAUSE_RE = re.compile(r"[^，。；！？,;!?]+")
 _DEAL_AMOUNT_RE = re.compile(r"\d+(?:\.\d+)?\s*亿")
 
 
@@ -1148,6 +1153,26 @@ def _is_major_deal_event(text: str) -> bool:
         return True
     if _has_tech_keyword(text):
         return True
+    return False
+
+
+def _is_completed_major_deal_event(text: str) -> bool:
+    """是否为已发生的大额经营事实（排除“拟/计划/预计/洽谈”等前瞻表述）。
+
+    预筛仍使用范围更宽的 ``_is_major_deal_event``，让潜在重大动作交给 LLM
+    判断；静默豁免、风险期降级与噪声豁免必须使用本函数，避免把尚未发生的
+    计划当成确定性事实。
+    """
+    if not _is_major_deal_event(text):
+        return False
+    for clause in _DEAL_CLAUSE_RE.findall(text or ""):
+        actions = [a for a in _DEAL_ACTION_WORDS if a in clause]
+        if not actions:
+            continue
+        action_pos = min(clause.find(a) for a in actions)
+        prefix = clause[max(0, action_pos - 8):action_pos]
+        if not any(word in prefix for word in _FORWARD_DEAL_WORDS):
+            return True
     return False
 
 

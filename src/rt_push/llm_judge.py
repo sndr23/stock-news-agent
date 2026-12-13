@@ -18,6 +18,12 @@ logger = logging.getLogger("real_time_push")
 # LLM 快速重要性判定
 # ============================================================
 _LLM_SYSTEM_PROMPT = """你是A股资讯重要性审核员。判断每条资讯是否属于"必须立即推送的重大消息"。
+工作契约：
+- 只依据本条输入中的 title/content/published_at/source 和 related_recent 判断，不补充外部知识，不猜测未提供的事实。
+- 先识别"已经发生的事实"，再判断影响。已发生事实包括官方动作、公司公告、已披露数据、已交付/签约/量产/获批等完成态事件；"拟/计划/预计/有望/考虑/传闻"只能作为待验证信息。
+- 标题给出明确硬事实即可判重大，不要求正文完整；正文缺失或截断时，不要因此把已有事实降格为传闻。
+- push 只表示"是否值得立即推送"；score 表示影响强度；direction 表示方向；confidence 表示本次判断证据充分度。四者不得互相反推。
+- 证据不足但事件可能重大时，decision_status="uncertain"、confidence="low"，并在 reason 说明缺少什么；不要伪造事实，也不要把"不确定"直接写成确定的利空/利好。
 推送优先级由高到低，以下任一条件成立则应判为推送：
 1. 全球流动性/利率/汇率/套息/资金面事件（驱动万亿级量化资金系统性调仓的因子信号，market 级必推）：
    - 日本央行货币政策（加息/降息/YCC 调整/购债变化/植田和男等重要官员释放政策转向信号）及
@@ -90,11 +96,14 @@ _LLM_SYSTEM_PROMPT = """你是A股资讯重要性审核员。判断每条资讯�
 对每条输入严格输出一个 JSON 数组元素，字段：
 {"idx": 输入的idx原样回显, "title": "原标题", "push": true/false, "score": 0到10的整数, "direction": "bullish|mildly_bullish|neutral|mixed|mildly_bearish|bearish",
  "scope": "market|sector|stock", "sectors": ["板块名"], "entities": ["事件主体公司/机构规范简称，1-3个，无则空数组"], "is_leader_stock": true/false,
+ "decision_status": "push|reject|uncertain", "confidence": "high|medium|low",
  "env_note": "与当前量化环境的关系标注", "reason": "一句话理由"}
 direction 必须区分强度：只有影响显著且方向明确才用 bullish/bearish（强档）；
 小幅波动用 mildly_bullish/mildly_bearish；方向不明用 neutral/mixed。
 is_leader_stock: 仅当该资讯主体是行业龙头个股（市值/地位第一梯队）时为 true，否则 false。
 entities: 事件的当事公司/机构/人物规范简称（如"恩智浦""安霸""美联储"），用于跨源同事件去重，必须与标题所述主体一致。
+decision_status: push=事实与重要性均达到推送条件；reject=明确不满足；uncertain=可能是重大事件但输入证据不足。uncertain 时 push 必须为 false，且 confidence 必须为 low。
+confidence: high=有明确完成态事实/官方数据/公告；medium=事实明确但影响幅度需推断；low=主要是计划、传闻、观点或正文不足。
 env_note: 仅当用户消息开头给出【当前量化环境】时输出——资讯方向与量化环境同向标"共振: ..."（一句话）；
 反向标"背离: ..."并提示谨慎（如"背离: 利好消息但风险收缩期，量化资金在降仓，谨慎对待"）；
 环境缺失或该资讯与量化资金环境无关时输出空字符串。env_note 只描述事件与量化环境的关系，
@@ -119,13 +128,16 @@ def _build_llm_user_prompt(items: list, env_context: str = "", pushed_events: li
             "title": str(n.get("title", ""))[:80],
             "content": str(n.get("content", "") or "")[:200],
             "published_at": str(n.get("published_at", "")),
+            "source": str(n.get("source", "") or "")[:40],
         }
         related = _related_recent_note(n, pushed_events or [])
         if related:
             row["related_recent"] = related
         lines.append(json.dumps(row, ensure_ascii=False))
     header = f"【当前量化环境】{env_context}\n\n" if env_context else ""
-    return header + "请逐条审核以下资讯（不要遗漏任何一条，idx 原样回显）:\n[\n" + ",\n".join(lines) + "\n]"
+    return (header + "请逐条审核以下资讯（不要遗漏任何一条，idx 原样回显）。"
+            "只使用输入字段中的证据；计划/预测与已发生事实必须分开，证据不足标记 uncertain：\n[\n"
+            + ",\n".join(lines) + "\n]")
 
 
 def _rescue_judge_object(obj_text: str) -> dict | None:
@@ -150,6 +162,8 @@ def _rescue_judge_object(obj_text: str) -> dict | None:
         "direction": _str_field("direction", "neutral"),
         "scope": _str_field("scope", "stock"),
         "reason": _str_field("reason", ""),
+        "decision_status": _str_field("decision_status", ""),
+        "confidence": _str_field("confidence", ""),
     }
     m_idx = re.search(r'"idx"\s*:\s*(\d+)', obj_text)
     if m_idx:
@@ -235,6 +249,8 @@ def _hang_judge(news: dict) -> dict:
         "title": str(news.get("title", "") or ""),
         "push": False,
         "judged": False,
+        "decision_status": "uncertain",
+        "confidence": "low",
         "score": 0,
         "direction": "neutral",
         "scope": "stock",
@@ -249,9 +265,22 @@ def _hang_judge(news: dict) -> dict:
 def _format_llm_judge_result(news: dict, entry: dict) -> dict:
     """将单条 LLM 回显归一化为推送管线使用的判定结构。"""
     title = str(news.get("title", "") or "").strip()
+    push = _as_bool(entry.get("push", False), False)
+    decision_status = str(entry.get("decision_status", "") or "").strip().lower()
+    if decision_status not in ("push", "reject", "uncertain"):
+        decision_status = "push" if push else "reject"
+    if decision_status == "uncertain":
+        push = False
+    elif decision_status == "push":
+        push = True
+    elif decision_status == "reject":
+        push = False
+    confidence = str(entry.get("confidence", "") or "").strip().lower()
+    if confidence not in ("high", "medium", "low"):
+        confidence = ""
     return {
         "title": title,
-        "push": _as_bool(entry.get("push", False), False),
+        "push": push,
         "judged": True,
         "score": entry.get("score", 0),
         "direction": _normalize_direction(entry.get("direction", "neutral"), news),
@@ -260,6 +289,8 @@ def _format_llm_judge_result(news: dict, entry: dict) -> dict:
         "entities": [str(x).strip() for x in _as_list(entry.get("entities"))
                      if isinstance(x, (str, int, float)) and str(x).strip()],
         "is_leader_stock": _as_bool(entry.get("is_leader_stock", False), False),
+        "decision_status": decision_status,
+        "confidence": confidence,
         "env_note": str(entry.get("env_note", "") or "").strip()[:80],
         "reason": str(entry.get("reason", "") or "").strip(),
     }
