@@ -86,6 +86,18 @@ class TestMajorDealPrefilter:
                                  "content": "", "category": "news"})
         assert not hit
 
+    def test_forward_deal_enters_llm_but_is_not_completed_fact(self):
+        text = "宁德时代拟签订200亿元储能订单"
+        _, hit = rtp._prefilter({"title": text, "content": "", "category": "news"})
+        assert hit
+        assert not rtp._is_completed_major_deal_event(text)
+
+    def test_completed_deal_is_actionable_fact(self):
+        text = "宁德时代签订200亿元储能订单"
+        assert rtp._is_completed_major_deal_event(text)
+        assert rtp._candidate_actionability({"title": text, "content": "",
+                                              "source": "财联社电报"}) == 1
+
 
 # ============================================================
 # 3. 科技词裸子串误命中修复
