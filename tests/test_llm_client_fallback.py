@@ -162,8 +162,8 @@ def test_trust_env_is_derived_from_each_provider_url(monkeypatch):
     ]
 
 
-def test_fallback2_default_model_is_agnes_3_1_flash(monkeypatch):
-    """未配置 LLM_FALLBACK2_MODEL 时，Agnes 备选级别默认使用 agnes-3.1-flash。"""
+def test_fallback2_default_model_is_agnes_3_0_flash(monkeypatch):
+    """未配置 LLM_FALLBACK2_MODEL 时，Agnes 备选级别默认使用 agnes-3.0-flash。"""
     monkeypatch.setattr(llm_client, "OPENROUTER_MODEL_NAME", "primary-model")
     monkeypatch.setattr(llm_client, "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
     monkeypatch.setattr(llm_client, "OPENROUTER_API_KEY", "primary-key")
@@ -184,5 +184,5 @@ def test_fallback2_default_model_is_agnes_3_1_flash(monkeypatch):
     chain = llm_client._build_llm_model_chain()
 
     assert len(chain) == 2
-    assert chain[1]["model"] == "agnes-3.1-flash"
+    assert chain[1]["model"] == "agnes-3.0-flash"
     assert chain[1]["base_url"] == "https://apihub.agnes-ai.cn/v1"
